@@ -1,0 +1,1344 @@
+// AdMedia Hub — Phase 1 (Print) schema.
+//
+// Conventions enforced here:
+//   * Money is DECIMAL(14,2) everywhere (I-7). Never Float, never Int paise.
+//   * Partner-scoped tables carry organization_id and index it FIRST (I-1).
+//   * Append-only tables (rate_cards, status_history, audit_logs) have no
+//     update path in their repositories (I-3).
+//   * Business-configurable values live in rate_rules / tax_rules (I-10).
+
+generator client {
+  provider = "prisma-client-js"
+  // "native" covers local development; the musl/OpenSSL-3 target is what the
+  // node:22-alpine containers need. Pinned rather than detected, because
+  // detection failing silently falls back to the wrong engine.
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Identity & access ──────────────────────────────────────────────────────
+
+enum OrganizationKind {
+  PORTAL
+  ADVERTISER
+  MEDIA_PARTNER
+}
+
+enum UserRole {
+  PORTAL_OWNER
+  PORTAL_ADMIN
+  SALES_EXECUTIVE
+  DESIGNER
+  FINANCE
+  ADVERTISER_ADMIN
+  ADVERTISER_USER
+  PARTNER_OPERATOR
+}
+
+model Organization {
+  id        String           @id @default(uuid()) @db.Uuid
+  kind      OrganizationKind
+  name      String
+  createdAt DateTime         @default(now()) @map("created_at")
+  updatedAt DateTime         @updatedAt @map("updated_at")
+
+  users         User[]
+  advertisers   Advertiser[]
+  mediaPartners MediaPartner[]
+
+  @@index([kind])
+  @@map("organizations")
+}
+
+model User {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  email          String   @unique
+  /// Argon2id/bcrypt hash. Never reversibly encrypted (FR-SEC-01).
+  passwordHash   String   @map("password_hash")
+  fullName       String   @map("full_name")
+  role           UserRole
+  isActive       Boolean  @default(true) @map("is_active")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  organization      Organization       @relation(fields: [organizationId], references: [id])
+  statusChanges     StatusHistory[]
+  auditLogs         AuditLog[]
+  refreshTokens     RefreshToken[]
+  designAssignments CreativeRequest[]  @relation("DesignAssignee")
+  creativeUploads   CreativeVersion[]
+  creativeDecisions CreativeApproval[]
+  approvalsRequested ApprovalRequest[] @relation("ApprovalRequester")
+  approvalsDecided   ApprovalRequest[] @relation("ApprovalDecider")
+  mediaConfirmations MediaConfirmation[]
+  proofsUploaded    PublicationProof[] @relation("ProofUploader")
+  proofsVerified    PublicationProof[] @relation("ProofVerifier")
+  tasks             Task[]             @relation("TaskAssignee")
+  notifications     Notification[]
+  documents         Document[]         @relation("DocumentUploader")
+
+  @@index([organizationId, role])
+  @@map("users")
+}
+
+// ─── Advertiser ─────────────────────────────────────────────────────────────
+
+enum AdvertiserType {
+  INDIVIDUAL
+  COMPANY
+  AGENCY
+}
+
+enum CreditTerms {
+  PREPAID
+  NET15
+  NET30
+}
+
+model Advertiser {
+  id             String         @id @default(uuid()) @db.Uuid
+  organizationId String         @map("organization_id") @db.Uuid
+  advertiserType AdvertiserType @map("advertiser_type")
+  companyName    String         @map("company_name")
+  gstin          String?
+  pan            String?
+  billingAddress String?        @map("billing_address")
+  industry       String?
+  creditTerms    CreditTerms    @default(PREPAID) @map("credit_terms")
+  createdAt      DateTime       @default(now()) @map("created_at")
+  updatedAt      DateTime       @updatedAt @map("updated_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+  campaigns    Campaign[]
+  quotes       Quote[]
+
+  @@index([organizationId])
+  @@map("advertisers")
+}
+
+// ─── Media partner & outlets ────────────────────────────────────────────────
+
+enum MediaType {
+  PRINT
+  DIGITAL
+  TV
+  RADIO
+}
+
+enum PartnerStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+model MediaPartner {
+  id             String        @id @default(uuid()) @db.Uuid
+  organizationId String        @map("organization_id") @db.Uuid
+  partnerName    String        @map("partner_name")
+  mediaType      MediaType     @map("media_type")
+  /// Self-relation supports Media Company -> Newspaper -> Edition (FR-MST-02).
+  parentId       String?       @map("parent_partner_id") @db.Uuid
+  status         PartnerStatus @default(ACTIVE)
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+
+  organization    Organization        @relation(fields: [organizationId], references: [id])
+  parent          MediaPartner?       @relation("PartnerHierarchy", fields: [parentId], references: [id])
+  children        MediaPartner[]      @relation("PartnerHierarchy")
+  publications    Publication[]
+  commissionRules   CommissionRule[]
+  settlements       PartnerSettlement[]
+  cancellationBands CancellationBand[]
+  releaseOrders     ReleaseOrder[]
+
+  @@index([organizationId, mediaType])
+  @@index([parentId])
+  @@map("media_partners")
+}
+
+model Publication {
+  id             String   @id @default(uuid()) @db.Uuid
+  mediaPartnerId String   @map("media_partner_id") @db.Uuid
+  name           String
+  language       String
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  mediaPartner MediaPartner         @relation(fields: [mediaPartnerId], references: [id])
+  editions     PublicationEdition[]
+
+  @@index([mediaPartnerId])
+  @@map("publications")
+}
+
+/// The bookable outlet for Print. booking_items.outlet_id points here.
+model PublicationEdition {
+  id            String   @id @default(uuid()) @db.Uuid
+  publicationId String   @map("publication_id") @db.Uuid
+  cityId        String   @map("city_id") @db.Uuid
+  editionName   String   @map("edition_name")
+  circulation   Int
+  /// Local time HH:MM by which a booking must be submitted (FR-PRT-06).
+  submissionCutoff String @default("17:00") @map("submission_cutoff")
+  /// Days before publication that the cut-off falls on. 1 = the day before.
+  submissionLeadDays Int  @default(1) @map("submission_lead_days")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  publication  Publication   @relation(fields: [publicationId], references: [id])
+  city         City          @relation(fields: [cityId], references: [id])
+  rateCards    RateCard[]
+  bookingItems BookingItem[]
+  quoteItems   QuoteItem[]
+  pageProfile  PageProfile?
+  inventory    PageInventory[]
+
+  @@index([publicationId])
+  @@index([cityId])
+  @@map("publication_editions")
+}
+
+// ─── Master data (I-10) ─────────────────────────────────────────────────────
+
+model State {
+  id     String @id @default(uuid()) @db.Uuid
+  name   String @unique
+  cities City[]
+
+  @@map("states")
+}
+
+model City {
+  id      String @id @default(uuid()) @db.Uuid
+  stateId String @map("state_id") @db.Uuid
+  name    String
+
+  state    State                @relation(fields: [stateId], references: [id])
+  editions PublicationEdition[]
+
+  @@unique([stateId, name])
+  @@map("cities")
+}
+
+enum AdTypeCode {
+  CLASSIFIED_TEXT
+  CLASSIFIED_DISPLAY
+  DISPLAY
+  RECRUITMENT
+  PROPERTY
+  MATRIMONIAL
+  OBITUARY
+  TENDER
+  EDUCATION
+  GOVERNMENT
+}
+
+model AdType {
+  id        String     @id @default(uuid()) @db.Uuid
+  code      AdTypeCode @unique
+  label     String
+  isActive  Boolean    @default(true) @map("is_active")
+
+  bookings CampaignBooking[]
+
+  @@map("ad_types")
+}
+
+/// Dates that price differently or block booking entirely (FR-PRT-05).
+model Holiday {
+  id        String   @id @default(uuid()) @db.Uuid
+  date      DateTime @db.Date
+  name      String
+  isBlocked Boolean  @default(false) @map("is_blocked")
+
+  @@unique([date, name])
+  @@map("holidays")
+}
+
+// ─── Pricing master data ────────────────────────────────────────────────────
+
+enum RateCardStatus {
+  DRAFT
+  ACTIVE
+  EXPIRED
+}
+
+/// APPEND-ONLY (I-3). A revision creates a new row with version + 1; the prior
+/// row is retained forever because historical bookings reference it (I-4).
+model RateCard {
+  id            String         @id @default(uuid()) @db.Uuid
+  editionId     String         @map("edition_id") @db.Uuid
+  version       Int            @default(1)
+  effectiveFrom DateTime       @map("effective_from") @db.Date
+  effectiveTo   DateTime?      @map("effective_to") @db.Date
+  /// Published rate per sq.cm — the media owner's official rate.
+  publishedRate Decimal        @map("published_rate") @db.Decimal(14, 2)
+  /// What the portal pays the partner. Admin/Owner visibility only (I-2).
+  procurementRate Decimal      @map("procurement_rate") @db.Decimal(14, 2)
+  /// What the advertiser pays. Basis for the pricing engine's baseRate.
+  sellingRate   Decimal        @map("selling_rate") @db.Decimal(14, 2)
+  status        RateCardStatus @default(ACTIVE)
+  createdAt     DateTime       @default(now()) @map("created_at")
+
+  edition      PublicationEdition @relation(fields: [editionId], references: [id])
+  rateRules    RateRule[]
+  bookingItems BookingItem[]
+  quoteItems   QuoteItem[]
+
+  @@unique([editionId, version])
+  @@index([editionId, status, effectiveFrom])
+  @@map("rate_cards")
+}
+
+enum RuleKind {
+  PERCENT
+  MULTIPLIER
+  FIXED
+}
+
+enum RuleCategory {
+  POSITION
+  COLOUR
+  DATE
+  DISCOUNT
+  SERVICE_FEE
+}
+
+/// Every premium and multiplier the pricing engine applies. A literal in code
+/// instead of a row here is a defect (I-10, FR-PRT-04).
+model RateRule {
+  id         String       @id @default(uuid()) @db.Uuid
+  rateCardId String       @map("rate_card_id") @db.Uuid
+  category   RuleCategory
+  /// Stable code, e.g. "position:FRONT_PAGE".
+  code       String
+  label      String
+  kind       RuleKind
+  value      Decimal      @db.Decimal(14, 4)
+  createdAt  DateTime     @default(now()) @map("created_at")
+
+  rateCard RateCard @relation(fields: [rateCardId], references: [id])
+
+  @@unique([rateCardId, code])
+  @@index([rateCardId, category])
+  @@map("rate_rules")
+}
+
+/// GST rates are an SRS §9.2 open item — configuration with a labelled default,
+/// never a hard-coded guess.
+model TaxRule {
+  id            String    @id @default(uuid()) @db.Uuid
+  code          String    @unique
+  label         String
+  kind          RuleKind  @default(PERCENT)
+  value         Decimal   @db.Decimal(14, 4)
+  effectiveFrom DateTime  @map("effective_from") @db.Date
+  effectiveTo   DateTime? @map("effective_to") @db.Date
+  isActive      Boolean   @default(true) @map("is_active")
+
+  @@index([isActive, effectiveFrom])
+  @@map("tax_rules")
+}
+
+// ─── Campaign & booking ─────────────────────────────────────────────────────
+
+enum BookingStatus {
+  DRAFT
+  QUOTATION_GENERATED
+  SUBMITTED
+  UNDER_ADMIN_REVIEW
+  CHANGES_REQUIRED
+  CREATIVE_REQUIRED
+  CREATIVE_IN_PROGRESS
+  PROOF_READY
+  AWAITING_ADVERTISER_APPROVAL
+  REVISION_REQUESTED
+  CREATIVE_APPROVED
+  AWAITING_PAYMENT
+  PAYMENT_CONFIRMED
+  RELEASE_ORDER_GENERATED
+  SENT_TO_MEDIA_PARTNER
+  MEDIA_CONFIRMED
+  SCHEDULED
+  PUBLISHED
+  PROOF_RECEIVED
+  COMPLETED
+  SETTLEMENT_PENDING
+  SETTLED
+  CANCELLED
+  REFUND_PENDING
+  REFUNDED
+}
+
+enum PrintColour {
+  BW
+  TWO_COLOUR
+  FOUR_COLOUR
+}
+
+model Campaign {
+  id           String   @id @default(uuid()) @db.Uuid
+  /// Business key, e.g. ADV-2026-000123 (FR-CAM-01).
+  reference    String   @unique
+  advertiserId String   @map("advertiser_id") @db.Uuid
+  name         String
+  objective    String?
+  startDate    DateTime @map("start_date") @db.Date
+  endDate      DateTime @map("end_date") @db.Date
+  totalValue   Decimal  @default(0) @map("total_value") @db.Decimal(14, 2)
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  advertiser Advertiser        @relation(fields: [advertiserId], references: [id])
+  bookings   CampaignBooking[]
+
+  @@index([advertiserId, startDate])
+  @@map("campaigns")
+}
+
+model CampaignBooking {
+  id         String        @id @default(uuid()) @db.Uuid
+  /// Business key, e.g. PRINT-001.
+  reference  String        @unique
+  campaignId String        @map("campaign_id") @db.Uuid
+  mediaType  MediaType     @map("media_type")
+  adTypeId   String        @map("ad_type_id") @db.Uuid
+  status     BookingStatus @default(DRAFT)
+  colour     PrintColour   @default(BW)
+  publicationDate DateTime @map("publication_date") @db.Date
+
+  // Pricing breakdown (I-7). selling_price reconciles to:
+  //   base + premium + creative_fee - discount + service_fee + tax
+  basePrice    Decimal @default(0) @map("base_price") @db.Decimal(14, 2)
+  premium      Decimal @default(0) @db.Decimal(14, 2)
+  discount     Decimal @default(0) @db.Decimal(14, 2)
+  creativeFee  Decimal @default(0) @map("creative_fee") @db.Decimal(14, 2)
+  serviceFee   Decimal @default(0) @map("service_fee") @db.Decimal(14, 2)
+  tax          Decimal @default(0) @db.Decimal(14, 2)
+  sellingPrice Decimal @default(0) @map("selling_price") @db.Decimal(14, 2)
+
+  /// CONFIDENTIAL (I-2) — Admin and Portal Owner only. Must never appear in an
+  /// advertiser- or partner-facing DTO, log line, export or dashboard aggregate.
+  partnerCost  Decimal @default(0) @map("partner_cost") @db.Decimal(14, 2)
+  /// CONFIDENTIAL (I-2) — computed as selling_price - partner_cost - tax.
+  portalMargin Decimal @default(0) @map("portal_margin") @db.Decimal(14, 2)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  campaign        Campaign          @relation(fields: [campaignId], references: [id])
+  adType          AdType            @relation(fields: [adTypeId], references: [id])
+  items           BookingItem[]
+  statusHistory   StatusHistory[]
+  creativeRequest CreativeRequest?
+  approvalRequests ApprovalRequest[]
+  payments        Payment[]
+  releaseOrders   ReleaseOrder[]
+  invoices        Invoice[]
+  refunds         Refund[]
+  commission      Commission?
+  tasks           Task[]
+  documents       Document[]
+
+  @@index([campaignId, status])
+  @@index([status, publicationDate])
+  @@index([adTypeId])
+  @@map("campaign_bookings")
+}
+
+model BookingItem {
+  id        String  @id @default(uuid()) @db.Uuid
+  bookingId String  @map("booking_id") @db.Uuid
+  editionId String  @map("edition_id") @db.Uuid
+  /// Locks the rate card in force at booking time (I-4).
+  rateCardId String @map("rate_card_id") @db.Uuid
+
+  widthCm  Decimal @map("width_cm") @db.Decimal(10, 2)
+  heightCm Decimal @map("height_cm") @db.Decimal(10, 2)
+  /// Area in sq.cm — width x height, stored so the line is reproducible.
+  quantity Decimal @db.Decimal(14, 4)
+  /// Position code this line was booked into. The Release Order needs it to
+  /// tell the publication where the ad goes, and release needs it to find the
+  /// right inventory row.
+  position String  @default("ANY_PAGE")
+  /// Column-centimetres consumed, computed from the edition's page profile.
+  consumedCcm Decimal @default(0) @map("consumed_ccm") @db.Decimal(10, 2)
+
+  baseAmount Decimal @map("base_amount") @db.Decimal(14, 2)
+  premium    Decimal @default(0) @db.Decimal(14, 2)
+  discount   Decimal @default(0) @db.Decimal(14, 2)
+  lineTotal  Decimal @map("line_total") @db.Decimal(14, 2)
+  /// CONFIDENTIAL (I-2).
+  partnerCost Decimal @default(0) @map("partner_cost") @db.Decimal(14, 2)
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  booking      CampaignBooking    @relation(fields: [bookingId], references: [id])
+  edition      PublicationEdition @relation(fields: [editionId], references: [id])
+  rateCard     RateCard           @relation(fields: [rateCardId], references: [id])
+  invoiceItems InvoiceItem[]
+
+  @@index([bookingId])
+  @@index([editionId])
+  @@index([rateCardId])
+  @@map("booking_items")
+}
+
+/// APPEND-ONLY (I-3, I-5). Written in the same transaction as the status change.
+model StatusHistory {
+  id             String         @id @default(uuid()) @db.Uuid
+  bookingId      String         @map("booking_id") @db.Uuid
+  previousStatus BookingStatus? @map("previous_status")
+  newStatus      BookingStatus  @map("new_status")
+  changedById    String         @map("changed_by") @db.Uuid
+  changedAt      DateTime       @default(now()) @map("changed_at")
+  remarks        String?
+
+  booking   CampaignBooking @relation(fields: [bookingId], references: [id])
+  changedBy User            @relation(fields: [changedById], references: [id])
+
+  @@index([bookingId, changedAt])
+  @@index([changedById])
+  @@map("status_history")
+}
+
+/// APPEND-ONLY (I-3, I-6). Committed in the same transaction as the change.
+model AuditLog {
+  id          String   @id @default(uuid()) @db.Uuid
+  entityType  String   @map("entity_type")
+  entityId    String   @map("entity_id")
+  action      String
+  oldValue    Json?    @map("old_value")
+  newValue    Json?    @map("new_value")
+  performedById String @map("performed_by") @db.Uuid
+  performedAt DateTime @default(now()) @map("performed_at")
+  ipAddress   String?  @map("ip_address")
+
+  performedBy User @relation(fields: [performedById], references: [id])
+
+  @@index([entityType, entityId, performedAt])
+  @@index([performedAt])
+  @@index([performedById])
+  @@map("audit_logs")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Identity — refresh token rotation (FR-AUTH-01, AGENTS.md §8)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Rotating refresh tokens with a revocation path. Only the hash is stored, so
+/// a database leak does not yield usable tokens.
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at")
+  revokedAt DateTime? @map("revoked_at")
+  /// Set when this token is rotated, so a replayed old token is detectable.
+  replacedById String? @map("replaced_by") @db.Uuid
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+  @@map("refresh_tokens")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Quotation (FR-QUO)
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum QuoteStatus {
+  DRAFT
+  SENT
+  ACCEPTED
+  REJECTED
+  NEGOTIATION_REQUESTED
+  CONVERTED
+  EXPIRED
+}
+
+model Quote {
+  id           String      @id @default(uuid()) @db.Uuid
+  /// Business key, e.g. QT-2026-00567 (FR-QUO-01).
+  reference    String      @unique
+  advertiserId String      @map("advertiser_id") @db.Uuid
+  status       QuoteStatus @default(DRAFT)
+  validUntil   DateTime    @map("valid_until") @db.Date
+
+  basePrice   Decimal @default(0) @map("base_price") @db.Decimal(14, 2)
+  premium     Decimal @default(0) @db.Decimal(14, 2)
+  discount    Decimal @default(0) @db.Decimal(14, 2)
+  creativeFee Decimal @default(0) @map("creative_fee") @db.Decimal(14, 2)
+  serviceFee  Decimal @default(0) @map("service_fee") @db.Decimal(14, 2)
+  tax         Decimal @default(0) @db.Decimal(14, 2)
+  totalAmount Decimal @default(0) @map("total_amount") @db.Decimal(14, 2)
+
+  /// Full engine breakdown, retained so the quote can be reproduced exactly.
+  breakdown Json?
+
+  convertedBookingId String?  @map("converted_booking_id") @db.Uuid
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
+
+  advertiser Advertiser  @relation(fields: [advertiserId], references: [id])
+  items      QuoteItem[]
+
+  @@index([advertiserId, status])
+  @@map("quotes")
+}
+
+model QuoteItem {
+  id        String @id @default(uuid()) @db.Uuid
+  quoteId   String @map("quote_id") @db.Uuid
+  editionId String @map("edition_id") @db.Uuid
+  rateCardId String @map("rate_card_id") @db.Uuid
+
+  widthCm  Decimal @map("width_cm") @db.Decimal(10, 2)
+  heightCm Decimal @map("height_cm") @db.Decimal(10, 2)
+  quantity Decimal @db.Decimal(14, 4)
+  position String?
+
+  baseAmount Decimal @map("base_amount") @db.Decimal(14, 2)
+  premium    Decimal @default(0) @db.Decimal(14, 2)
+  discount   Decimal @default(0) @db.Decimal(14, 2)
+  lineTotal  Decimal @map("line_total") @db.Decimal(14, 2)
+
+  quote    Quote              @relation(fields: [quoteId], references: [id])
+  edition  PublicationEdition @relation(fields: [editionId], references: [id])
+  rateCard RateCard           @relation(fields: [rateCardId], references: [id])
+
+  @@index([quoteId])
+  @@index([editionId])
+  @@index([rateCardId])
+  @@map("quote_items")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Creative (FR-CRE)
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum CreativeSource {
+  ADVERTISER_UPLOAD
+  DESIGN_REQUEST
+}
+
+enum CreativeVersionStatus {
+  DRAFT
+  UNDER_INTERNAL_REVIEW
+  AWAITING_ADVERTISER
+  REVISION_REQUESTED
+  LOCKED
+}
+
+model CreativeRequest {
+  id        String         @id @default(uuid()) @db.Uuid
+  /// Design job business key, e.g. DES-2026-00452.
+  reference String         @unique
+  bookingId String         @unique @map("booking_id") @db.Uuid
+  source    CreativeSource
+  /// Design brief fields, present only for DESIGN_REQUEST.
+  brief     Json?
+  assignedToId String?     @map("assigned_to") @db.Uuid
+  createdAt DateTime       @default(now()) @map("created_at")
+  updatedAt DateTime       @updatedAt @map("updated_at")
+
+  booking    CampaignBooking   @relation(fields: [bookingId], references: [id])
+  assignedTo User?             @relation("DesignAssignee", fields: [assignedToId], references: [id])
+  versions   CreativeVersion[]
+
+  @@index([assignedToId])
+  @@map("creative_requests")
+}
+
+/// APPEND-ONLY (I-3). A revision creates a new version; none is ever edited.
+model CreativeVersion {
+  id                String                @id @default(uuid()) @db.Uuid
+  creativeRequestId String                @map("creative_request_id") @db.Uuid
+  versionNumber     Int                   @map("version_number")
+  fileUrl           String                @map("file_url")
+  fileName          String                @map("file_name")
+  mimeType          String                @map("mime_type")
+  fileSizeBytes     Int                   @map("file_size_bytes")
+  status            CreativeVersionStatus @default(DRAFT)
+  uploadedById      String                @map("uploaded_by") @db.Uuid
+  uploadedAt        DateTime              @default(now()) @map("uploaded_at")
+  /// Set once, when the advertiser approves. An RO may reference only this (I-9).
+  lockedAt          DateTime?             @map("locked_at")
+
+  creativeRequest CreativeRequest    @relation(fields: [creativeRequestId], references: [id])
+  uploadedBy      User               @relation(fields: [uploadedById], references: [id])
+  approvals       CreativeApproval[]
+  releaseOrders   ReleaseOrder[]
+
+  @@unique([creativeRequestId, versionNumber])
+  @@index([creativeRequestId, status])
+  @@index([uploadedById])
+  @@map("creative_versions")
+}
+
+enum ApprovalDecision {
+  APPROVED
+  REVISION_REQUESTED
+  REJECTED
+}
+
+/// APPEND-ONLY (I-3).
+model CreativeApproval {
+  id                String           @id @default(uuid()) @db.Uuid
+  creativeVersionId String           @map("creative_version_id") @db.Uuid
+  decision          ApprovalDecision
+  decidedById       String           @map("decided_by") @db.Uuid
+  decidedAt         DateTime         @default(now()) @map("decided_at")
+  comments          String?
+
+  creativeVersion CreativeVersion @relation(fields: [creativeVersionId], references: [id])
+  decidedBy       User            @relation(fields: [decidedById], references: [id])
+
+  @@index([creativeVersionId, decidedAt])
+  @@index([decidedById])
+  @@map("creative_approvals")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Approval matrix (FR-APR-03)
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum ApprovalType {
+  DISCOUNT
+  CREDIT
+  REFUND
+  PRICE_OVERRIDE
+  COMMISSION_CHANGE
+  CANCELLATION
+}
+
+enum ApprovalState {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+/// Threshold tiers, configurable master data — never hard-coded (I-10).
+/// SRS §9.2 lists the percentages as unconfirmed; seeded with labelled defaults.
+model ApprovalThreshold {
+  id           String       @id @default(uuid()) @db.Uuid
+  type         ApprovalType
+  /// Inclusive lower bound (percent or amount, depending on type).
+  minValue     Decimal      @map("min_value") @db.Decimal(14, 4)
+  /// Exclusive upper bound; null means unbounded.
+  maxValue     Decimal?     @map("max_value") @db.Decimal(14, 4)
+  /// Role that may approve within this band.
+  approverRole UserRole     @map("approver_role")
+  label        String
+  isActive     Boolean      @default(true) @map("is_active")
+
+  @@index([type, isActive])
+  @@map("approval_thresholds")
+}
+
+model ApprovalRequest {
+  id        String        @id @default(uuid()) @db.Uuid
+  type      ApprovalType
+  state     ApprovalState @default(PENDING)
+  bookingId String?       @map("booking_id") @db.Uuid
+  /// The value under review, e.g. 7 for a 7% discount.
+  value     Decimal       @db.Decimal(14, 4)
+  /// Role required to decide, resolved from ApprovalThreshold at creation.
+  requiredRole UserRole   @map("required_role")
+  requestedById String    @map("requested_by") @db.Uuid
+  decidedById   String?   @map("decided_by") @db.Uuid
+  decidedAt     DateTime? @map("decided_at")
+  remarks       String?
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  booking     CampaignBooking? @relation(fields: [bookingId], references: [id])
+  requestedBy User             @relation("ApprovalRequester", fields: [requestedById], references: [id])
+  decidedBy   User?            @relation("ApprovalDecider", fields: [decidedById], references: [id])
+
+  @@index([state, requiredRole])
+  @@index([bookingId])
+  @@index([requestedById])
+  @@index([decidedById])
+  @@map("approval_requests")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Payments (FR-PAY) — idempotent by construction (I-8)
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum PaymentMethod {
+  UPI
+  CARD
+  NET_BANKING
+  NEFT_RTGS
+  GATEWAY
+  WALLET
+  CREDIT_ACCOUNT
+}
+
+enum PaymentStatus {
+  PENDING
+  CAPTURED
+  FAILED
+  REFUNDED
+}
+
+model Payment {
+  id        String        @id @default(uuid()) @db.Uuid
+  reference String        @unique
+  bookingId String        @map("booking_id") @db.Uuid
+  invoiceId String?       @map("invoice_id") @db.Uuid
+  method    PaymentMethod
+  status    PaymentStatus @default(PENDING)
+  amount    Decimal       @db.Decimal(14, 2)
+  currency  String        @default("INR")
+
+  /// Caller-supplied key. The UNIQUE constraint is what actually makes capture
+  /// idempotent — a replayed request collides at the database rather than
+  /// relying on an application-level check that races (I-8, FR-PAY-02).
+  idempotencyKey String @unique @map("idempotency_key")
+
+  gatewayReference String?  @map("gateway_reference")
+  capturedAt       DateTime? @map("captured_at")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  booking CampaignBooking @relation(fields: [bookingId], references: [id])
+  invoice Invoice?        @relation(fields: [invoiceId], references: [id])
+  events  PaymentEvent[]
+  refunds Refund[]
+
+  @@index([bookingId, status])
+  @@index([invoiceId])
+  @@map("payments")
+}
+
+/// APPEND-ONLY gateway webhook log. A replayed webhook collides on
+/// (gateway, eventId) and is a no-op returning the original result (I-8).
+model PaymentEvent {
+  id        String   @id @default(uuid()) @db.Uuid
+  paymentId String?  @map("payment_id") @db.Uuid
+  gateway   String
+  eventId   String   @map("event_id")
+  eventType String   @map("event_type")
+  payload   Json
+  receivedAt DateTime @default(now()) @map("received_at")
+
+  payment Payment? @relation(fields: [paymentId], references: [id])
+
+  @@unique([gateway, eventId])
+  @@index([paymentId])
+  @@map("payment_events")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Release order, scheduling and proof (FR-REL, FR-MPP, FR-POP)
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum ReleaseOrderStatus {
+  GENERATED
+  SENT
+  ACCEPTED
+  REJECTED
+  CHANGE_REQUESTED
+}
+
+model ReleaseOrder {
+  id        String             @id @default(uuid()) @db.Uuid
+  /// Business key, e.g. RO-2026-00542.
+  reference String             @unique
+  bookingId String             @map("booking_id") @db.Uuid
+  /// The partner this RO addresses.
+  ///
+  /// One RO per (booking, partner). A multi-publication booking may span
+  /// several partners (FR-PRT-02), and a single shared RO would put every
+  /// partner's line items — and the combined total — in front of each of them.
+  /// This column is also the tenant key: partner scoping filters on it directly
+  /// rather than joining out through editions and publications (I-1).
+  mediaPartnerId String        @map("media_partner_id") @db.Uuid
+  /// MUST reference a Locked creative version — enforced in the service (I-9).
+  creativeVersionId String     @map("creative_version_id") @db.Uuid
+  status    ReleaseOrderStatus @default(GENERATED)
+  /// Value of THIS partner's line items only. Never the booking's combined
+  /// total, which would disclose spend with other partners (I-2).
+  partnerLineTotal Decimal     @default(0) @map("partner_line_total") @db.Decimal(14, 2)
+  issuedAt  DateTime           @default(now()) @map("issued_at")
+  sentAt    DateTime?          @map("sent_at")
+  specialInstructions String?  @map("special_instructions")
+
+  booking         CampaignBooking    @relation(fields: [bookingId], references: [id])
+  mediaPartner    MediaPartner       @relation(fields: [mediaPartnerId], references: [id])
+  creativeVersion CreativeVersion    @relation(fields: [creativeVersionId], references: [id])
+  confirmation    MediaConfirmation?
+  schedule        PublicationSchedule?
+
+  /// One RO per partner per booking — the database enforces it, not just the service.
+  @@unique([bookingId, mediaPartnerId])
+  @@index([mediaPartnerId, status])
+  @@index([status])
+  @@index([creativeVersionId])
+  @@map("release_orders")
+}
+
+model MediaConfirmation {
+  id             String   @id @default(uuid()) @db.Uuid
+  releaseOrderId String   @unique @map("release_order_id") @db.Uuid
+  confirmationNumber String @map("confirmation_number")
+  confirmedById  String   @map("confirmed_by") @db.Uuid
+  confirmedAt    DateTime @default(now()) @map("confirmed_at")
+  conditions     String?
+
+  releaseOrder ReleaseOrder @relation(fields: [releaseOrderId], references: [id])
+  confirmedBy  User         @relation(fields: [confirmedById], references: [id])
+
+  @@index([confirmedById])
+  @@map("media_confirmations")
+}
+
+model PublicationSchedule {
+  id             String   @id @default(uuid()) @db.Uuid
+  releaseOrderId String   @unique @map("release_order_id") @db.Uuid
+  scheduledDate  DateTime @map("scheduled_date") @db.Date
+  pageNumber     String?  @map("page_number")
+  slot           String?
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  releaseOrder ReleaseOrder        @relation(fields: [releaseOrderId], references: [id])
+  proofs       PublicationProof[]
+
+  @@index([scheduledDate])
+  @@map("publication_schedules")
+}
+
+model PublicationProof {
+  id         String   @id @default(uuid()) @db.Uuid
+  scheduleId String   @map("schedule_id") @db.Uuid
+  fileUrl    String   @map("file_url")
+  fileName   String   @map("file_name")
+  mimeType   String   @map("mime_type")
+  /// e-paper URL or telecast log reference, per medium (FR-POP-01).
+  externalReference String? @map("external_reference")
+  uploadedById String  @map("uploaded_by") @db.Uuid
+  uploadedAt DateTime @default(now()) @map("uploaded_at")
+  verifiedById String? @map("verified_by") @db.Uuid
+  verifiedAt DateTime? @map("verified_at")
+
+  schedule   PublicationSchedule @relation(fields: [scheduleId], references: [id])
+  uploadedBy User                @relation("ProofUploader", fields: [uploadedById], references: [id])
+  verifiedBy User?               @relation("ProofVerifier", fields: [verifiedById], references: [id])
+
+  @@index([scheduleId])
+  @@index([uploadedById])
+  @@index([verifiedById])
+  @@map("publication_proofs")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Finance — three reconcilable ledgers (FR-FIN-04)
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum InvoiceStatus {
+  DRAFT
+  ISSUED
+  PAID
+  OVERDUE
+  CANCELLED
+}
+
+model Invoice {
+  id        String        @id @default(uuid()) @db.Uuid
+  reference String        @unique
+  bookingId String        @map("booking_id") @db.Uuid
+  status    InvoiceStatus @default(DRAFT)
+  issuedAt  DateTime?     @map("issued_at")
+  dueAt     DateTime?     @map("due_at")
+
+  baseAmount  Decimal @map("base_amount") @db.Decimal(14, 2)
+  gstAmount   Decimal @map("gst_amount") @db.Decimal(14, 2)
+  totalAmount Decimal @map("total_amount") @db.Decimal(14, 2)
+  /// Tax breakdown (CGST/SGST/IGST lines) retained for GST filing.
+  taxBreakdown Json?
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  booking     CampaignBooking @relation(fields: [bookingId], references: [id])
+  items       InvoiceItem[]
+  payments    Payment[]
+  creditNotes CreditNote[]
+
+  @@index([bookingId, status])
+  @@index([status, dueAt])
+  @@map("invoices")
+}
+
+model InvoiceItem {
+  id            String  @id @default(uuid()) @db.Uuid
+  invoiceId     String  @map("invoice_id") @db.Uuid
+  bookingItemId String? @map("booking_item_id") @db.Uuid
+  description   String
+  amount        Decimal @db.Decimal(14, 2)
+  taxAmount     Decimal @default(0) @map("tax_amount") @db.Decimal(14, 2)
+
+  invoice     Invoice      @relation(fields: [invoiceId], references: [id])
+  bookingItem BookingItem? @relation(fields: [bookingItemId], references: [id])
+
+  @@index([invoiceId])
+  @@index([bookingItemId])
+  @@map("invoice_items")
+}
+
+enum RefundStatus {
+  PENDING
+  APPROVED
+  PROCESSED
+  REJECTED
+}
+
+model Refund {
+  id        String       @id @default(uuid()) @db.Uuid
+  reference String       @unique
+  bookingId String       @map("booking_id") @db.Uuid
+  paymentId String?      @map("payment_id") @db.Uuid
+  status    RefundStatus @default(PENDING)
+
+  /// Gross booking value the refund is computed from.
+  grossAmount        Decimal @map("gross_amount") @db.Decimal(14, 2)
+  mediaCancellationCharge Decimal @default(0) @map("media_cancellation_charge") @db.Decimal(14, 2)
+  creativeCharge     Decimal @default(0) @map("creative_charge") @db.Decimal(14, 2)
+  portalCancellationFee Decimal @default(0) @map("portal_cancellation_fee") @db.Decimal(14, 2)
+  /// gross − media charge − creative charge − portal fee (FR-CAN-01).
+  netRefundAmount    Decimal @map("net_refund_amount") @db.Decimal(14, 2)
+
+  processedAt DateTime? @map("processed_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  booking CampaignBooking @relation(fields: [bookingId], references: [id])
+  payment Payment?        @relation(fields: [paymentId], references: [id])
+
+  @@index([bookingId, status])
+  @@index([paymentId])
+  @@map("refunds")
+}
+
+model CreditNote {
+  id        String   @id @default(uuid()) @db.Uuid
+  reference String   @unique
+  invoiceId String   @map("invoice_id") @db.Uuid
+  amount    Decimal  @db.Decimal(14, 2)
+  reason    String
+  issuedAt  DateTime @default(now()) @map("issued_at")
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id])
+
+  @@index([invoiceId])
+  @@map("credit_notes")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Commission & settlement (FR-COM, FR-FIN-02)
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum CommissionModel {
+  PERCENTAGE
+  FIXED
+  MARGIN
+  SLAB
+}
+
+/// Per-partner commission configuration — master data (I-10, FR-COM-01).
+model CommissionRule {
+  id             String          @id @default(uuid()) @db.Uuid
+  mediaPartnerId String          @map("media_partner_id") @db.Uuid
+  model          CommissionModel
+  /// Percentage, fixed amount, or (for SLAB) ignored in favour of slabs.
+  value          Decimal         @default(0) @db.Decimal(14, 4)
+  effectiveFrom  DateTime        @map("effective_from") @db.Date
+  effectiveTo    DateTime?       @map("effective_to") @db.Date
+  isActive       Boolean         @default(true) @map("is_active")
+
+  mediaPartner MediaPartner        @relation(fields: [mediaPartnerId], references: [id])
+  slabs        CommissionSlab[]
+  commissions  Commission[]
+
+  @@index([mediaPartnerId, isActive, effectiveFrom])
+  @@map("commission_rules")
+}
+
+/// Tiered bands for the SLAB model.
+model CommissionSlab {
+  id               String   @id @default(uuid()) @db.Uuid
+  commissionRuleId String   @map("commission_rule_id") @db.Uuid
+  minAmount        Decimal  @map("min_amount") @db.Decimal(14, 2)
+  maxAmount        Decimal? @map("max_amount") @db.Decimal(14, 2)
+  percentage       Decimal  @db.Decimal(14, 4)
+
+  commissionRule CommissionRule @relation(fields: [commissionRuleId], references: [id])
+
+  @@index([commissionRuleId, minAmount])
+  @@map("commission_slabs")
+}
+
+model Commission {
+  id               String          @id @default(uuid()) @db.Uuid
+  bookingId        String          @unique @map("booking_id") @db.Uuid
+  commissionRuleId String          @map("commission_rule_id") @db.Uuid
+  model            CommissionModel
+  /// CONFIDENTIAL (I-2) — Admin/Owner only.
+  computedAmount   Decimal         @map("computed_amount") @db.Decimal(14, 2)
+  /// What the partner is owed: selling price − commission.
+  partnerPayable   Decimal         @map("partner_payable") @db.Decimal(14, 2)
+  computedAt       DateTime        @default(now()) @map("computed_at")
+
+  booking        CampaignBooking @relation(fields: [bookingId], references: [id])
+  commissionRule CommissionRule  @relation(fields: [commissionRuleId], references: [id])
+  settlementId   String?         @map("settlement_id") @db.Uuid
+  settlement     PartnerSettlement? @relation(fields: [settlementId], references: [id])
+
+  @@index([commissionRuleId])
+  @@index([settlementId])
+  @@map("commissions")
+}
+
+enum SettlementStatus {
+  PENDING
+  PAID
+}
+
+model PartnerSettlement {
+  id             String           @id @default(uuid()) @db.Uuid
+  reference      String           @unique
+  mediaPartnerId String           @map("media_partner_id") @db.Uuid
+  periodStart    DateTime         @map("period_start") @db.Date
+  periodEnd      DateTime         @map("period_end") @db.Date
+  status         SettlementStatus @default(PENDING)
+  totalPayable   Decimal          @map("total_payable") @db.Decimal(14, 2)
+  paymentReference String?        @map("payment_reference")
+  paidAt         DateTime?        @map("paid_at")
+  createdAt      DateTime         @default(now()) @map("created_at")
+
+  mediaPartner MediaPartner @relation(fields: [mediaPartnerId], references: [id])
+  commissions  Commission[]
+
+  @@index([mediaPartnerId, status])
+  @@index([periodStart, periodEnd])
+  @@map("partner_settlements")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Operations — tasks, notifications, documents (FR-TSK, FR-NOT, FR-API)
+// ═══════════════════════════════════════════════════════════════════════════
+
+enum TaskTeam {
+  BOOKING
+  DESIGN
+  MEDIA_COORDINATION
+  FINANCE
+}
+
+enum TaskState {
+  OPEN
+  IN_PROGRESS
+  DONE
+  CANCELLED
+}
+
+/// SLA targets are an SRS §9.2 open item — configuration, not constants (I-10).
+model SlaTarget {
+  id           String   @id @default(uuid()) @db.Uuid
+  taskType     String   @unique @map("task_type")
+  team         TaskTeam
+  targetHours  Int      @map("target_hours")
+  /// Fraction of target at which the task turns Amber, e.g. 0.75.
+  amberAtRatio Decimal  @default(0.75) @map("amber_at_ratio") @db.Decimal(4, 2)
+  isActive     Boolean  @default(true) @map("is_active")
+
+  @@map("sla_targets")
+}
+
+model Task {
+  id        String    @id @default(uuid()) @db.Uuid
+  taskType  String    @map("task_type")
+  team      TaskTeam
+  state     TaskState @default(OPEN)
+  bookingId String?   @map("booking_id") @db.Uuid
+  assignedToId String? @map("assigned_to") @db.Uuid
+  /// Absolute deadline, computed from the SLA target at creation. Stored rather
+  /// than derived so a later SLA change cannot retroactively breach old tasks.
+  dueAt     DateTime  @map("due_at")
+  completedAt DateTime? @map("completed_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  booking    CampaignBooking? @relation(fields: [bookingId], references: [id])
+  assignedTo User?            @relation("TaskAssignee", fields: [assignedToId], references: [id])
+
+  @@index([state, dueAt])
+  @@index([team, state])
+  @@index([bookingId])
+  @@index([assignedToId])
+  @@map("tasks")
+}
+
+enum NotificationChannel {
+  EMAIL
+  SMS
+  WHATSAPP
+  IN_PORTAL
+}
+
+model Notification {
+  id        String              @id @default(uuid()) @db.Uuid
+  userId    String              @map("user_id") @db.Uuid
+  channel   NotificationChannel
+  eventType String              @map("event_type")
+  subject   String
+  body      String
+  bookingId String?             @map("booking_id") @db.Uuid
+  sentAt    DateTime?           @map("sent_at")
+  readAt    DateTime?           @map("read_at")
+  createdAt DateTime            @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId, readAt])
+  @@index([sentAt])
+  @@map("notifications")
+}
+
+enum DocumentKind {
+  BRIEF
+  QUOTE
+  PURCHASE_ORDER
+  CREATIVE
+  RELEASE_ORDER
+  PROOF
+  INVOICE
+  RECEIPT
+  OTHER
+}
+
+model Document {
+  id        String       @id @default(uuid()) @db.Uuid
+  kind      DocumentKind
+  bookingId String?      @map("booking_id") @db.Uuid
+  fileUrl   String       @map("file_url")
+  fileName  String       @map("file_name")
+  mimeType  String       @map("mime_type")
+  fileSizeBytes Int      @map("file_size_bytes")
+  uploadedById String    @map("uploaded_by") @db.Uuid
+  uploadedAt DateTime    @default(now()) @map("uploaded_at")
+
+  booking    CampaignBooking? @relation(fields: [bookingId], references: [id])
+  uploadedBy User             @relation("DocumentUploader", fields: [uploadedById], references: [id])
+
+  @@index([bookingId, kind])
+  @@index([uploadedById])
+  @@map("documents")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Cancellation policy (FR-CAN-01) — configurable per partner (I-10)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Media cancellation charge bands, counting DOWN from the publication date.
+/// A null mediaPartnerId is the portal-wide default, used when a partner has
+/// no policy of its own.
+model CancellationBand {
+  id             String  @id @default(uuid()) @db.Uuid
+  mediaPartnerId String? @map("media_partner_id") @db.Uuid
+  minDaysBefore  Int     @map("min_days_before")
+  /// Exclusive upper bound; null means unbounded.
+  maxDaysBefore  Int?    @map("max_days_before")
+  percentage     Decimal @db.Decimal(14, 4)
+  isActive       Boolean @default(true) @map("is_active")
+
+  mediaPartner MediaPartner? @relation(fields: [mediaPartnerId], references: [id])
+
+  @@index([mediaPartnerId, isActive, minDaysBefore])
+  @@map("cancellation_bands")
+}
+
+/// Portal's own cancellation fee, and the submission cut-off policy knobs.
+model PortalPolicy {
+  id                    String  @id @default(uuid()) @db.Uuid
+  key                   String  @unique
+  value                 Decimal @db.Decimal(14, 4)
+  label                 String
+  isActive              Boolean @default(true) @map("is_active")
+
+  @@map("portal_policies")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Print inventory — column-centimetres (FR-PRT-03, FR-PRT-05, FR-PRT-06)
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Standard size presets (FR-PRT-03). Custom width x height stays available;
+/// these are the shortcuts an advertiser picks instead of measuring.
+///
+/// SRS GAP: the specification lists an ad_sizes master but never states the
+/// actual dimensions. Seeded values are placeholders labelled UNCONFIRMED and
+/// must be replaced with the publisher's real rate-card sizes before launch.
+model AdSize {
+  id         String  @id @default(uuid()) @db.Uuid
+  code       String  @unique
+  label      String
+  widthCm    Decimal @map("width_cm") @db.Decimal(10, 2)
+  heightCm   Decimal @map("height_cm") @db.Decimal(10, 2)
+  /// A full-page preset consumes the whole page's capacity, which is what makes
+  /// any other ad on that page fail.
+  isFullPage Boolean @default(false) @map("is_full_page")
+  isActive   Boolean @default(true) @map("is_active")
+
+  @@index([isActive])
+  @@map("ad_sizes")
+}
+
+/// Page geometry per edition. Column-centimetres are the trading unit for
+/// Indian print: one ccm is one column wide by one centimetre tall.
+///
+/// SRS GAP: no page geometry is specified anywhere. Seeded as UNCONFIRMED.
+model PageProfile {
+  id             String  @id @default(uuid()) @db.Uuid
+  editionId      String  @unique @map("edition_id") @db.Uuid
+  columnsPerPage Int     @map("columns_per_page")
+  columnWidthCm  Decimal @map("column_width_cm") @db.Decimal(10, 2)
+  pageHeightCm   Decimal @map("page_height_cm") @db.Decimal(10, 2)
+
+  edition PublicationEdition @relation(fields: [editionId], references: [id])
+
+  @@map("page_profiles")
+}
+
+/// Saleable space for one (edition, date, position).
+///
+/// Each named position is a distinct physical page with its own capacity;
+/// ANY_PAGE is run-of-paper and draws on a larger shared pool. Rows are created
+/// lazily on first booking for a date, so seeding every future date is not
+/// required.
+model PageInventory {
+  id              String   @id @default(uuid()) @db.Uuid
+  editionId       String   @map("edition_id") @db.Uuid
+  publicationDate DateTime @map("publication_date") @db.Date
+  /// Matches the rate-rule position code, e.g. "FRONT_PAGE".
+  positionCode    String   @map("position_code")
+  capacityCcm     Decimal  @map("capacity_ccm") @db.Decimal(10, 2)
+  /// Consumed space. The CHECK constraint in the migration is what actually
+  /// prevents overselling under concurrency; the service does a compare-and-swap
+  /// on top so the failure surfaces as a domain error rather than a driver error.
+  bookedCcm       Decimal  @default(0) @map("booked_ccm") @db.Decimal(10, 2)
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  edition PublicationEdition @relation(fields: [editionId], references: [id])
+
+  @@unique([editionId, publicationDate, positionCode])
+  @@index([editionId, publicationDate])
+  @@map("page_inventory")
+}

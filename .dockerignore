@@ -1,0 +1,44 @@
+# Keep the build context small — this is the single biggest lever on build speed.
+**/node_modules
+**/.next
+**/dist
+**/build
+**/out
+**/coverage
+**/.turbo
+**/.cache
+
+.git
+.github
+.gitignore
+
+# Never bake real secrets into an image layer.
+.env
+.env.*
+!.env.example
+
+**/*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+.DS_Store
+.vscode
+.idea
+*.swp
+
+# Docs and tests are not needed to build a runtime image.
+docs
+**/*.md
+!README.md
+**/*.test.ts
+**/*.test.tsx
+**/*.spec.ts
+**/__tests__
+e2e
+playwright-report
+test-results
+
+Dockerfile*
+docker-compose*.yml
+.dockerignore

@@ -1,0 +1,22 @@
+# Secrets and local overrides — never commit
+.env
+.env.local
+CLAUDE.local.md
+.claude/settings.local.json
+
+# Dependencies and build output
+node_modules/
+.pnpm-store/
+dist/
+build/
+.next/
+coverage/
+*.tsbuildinfo
+
+# Extracted requirement text — duplicates the .docx source of truth
+docs/requirements/SRS.txt
+docs/requirements/BRD.txt
+
+# OS / editor noise
+.DS_Store
+*.log

@@ -1,0 +1,111 @@
+# syntax=docker/dockerfile:1.7
+# NestJS API — multi-stage build for a pnpm workspace monorepo.
+# Stages: base → deps → builder → prod-deps → runner (and `dev` for hot reload).
+
+########################################
+# base — shared toolchain
+########################################
+FROM node:22-alpine AS base
+ENV PNPM_HOME=/pnpm PATH=$PNPM_HOME:$PATH
+RUN corepack enable && apk add --no-cache libc6-compat openssl
+WORKDIR /app
+
+########################################
+# deps — install ALL deps, cached on lockfile only
+# Manifests are copied before source so this layer survives source edits.
+########################################
+FROM base AS deps
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY apps/api/package.json ./apps/api/
+COPY packages/types/package.json ./packages/types/
+COPY packages/pricing/package.json ./packages/pricing/
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile
+
+########################################
+# builder — generate client, compile TypeScript
+########################################
+FROM base AS builder
+# Workspace links are NOT hoisted: node-linker=hoisted flattens external
+# dependencies to /app/node_modules, but pnpm still writes @app/* symlinks
+# into each consuming package. packages/types has no workspace deps, so it
+# has no node_modules of its own — copying it would fail.
+COPY --from=deps /app/node_modules ./node_modules
+COPY --from=deps /app/apps/api/node_modules ./apps/api/node_modules
+COPY --from=deps /app/packages/pricing/node_modules ./packages/pricing/node_modules
+COPY . .
+RUN pnpm --filter @app/types build \
+ && pnpm --filter @app/pricing build \
+ && pnpm --filter @app/api exec prisma generate \
+ && pnpm --filter @app/api build
+
+########################################
+# prod-deps — production dependency tree only (no compilers, no test libs)
+########################################
+FROM base AS prod-deps
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY apps/api/package.json ./apps/api/
+COPY packages/types/package.json ./packages/types/
+COPY packages/pricing/package.json ./packages/pricing/
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile --prod
+
+########################################
+# dev — used by docker-compose.override.yml for hot reload
+########################################
+FROM base AS dev
+ENV NODE_ENV=development
+COPY --from=deps /app/node_modules ./node_modules
+COPY --from=deps /app/apps/api/node_modules ./apps/api/node_modules
+COPY --from=deps /app/packages/pricing/node_modules ./packages/pricing/node_modules
+COPY . .
+# .dockerignore excludes **/dist, so the workspace packages arrive as source only.
+# They resolve through `main: dist/index.js`, so they must be compiled here or
+# the API cannot import @app/types / @app/pricing at runtime.
+RUN pnpm --filter @app/types build \
+ && pnpm --filter @app/pricing build \
+ && pnpm --filter @app/api exec prisma generate
+EXPOSE 3001 9229
+
+# The runner stage has a HEALTHCHECK; the dev stage needs its own, because
+# docker-compose.yml gates `web` on `api: condition: service_healthy` and a
+# container with no healthcheck can never satisfy that. start_period is longer
+# than the runner's: `nest start --watch` compiles before it serves.
+HEALTHCHECK --interval=15s --timeout=3s --start-period=90s --retries=10 \
+  CMD wget --no-verbose --tries=1 --spider http://127.0.0.1:3001/health || exit 1
+
+CMD ["pnpm", "--filter", "@app/api", "start:dev"]
+
+########################################
+# runner — final production image, non-root
+########################################
+FROM base AS runner
+ENV NODE_ENV=production \
+    PORT=3001
+RUN addgroup -S nodejs -g 1001 && adduser -S api -u 1001 -G nodejs
+
+# One hoisted tree (see .npmrc). Production dependencies only — no compilers,
+# no test libraries. Workspace packages are symlinks into /app/packages, whose
+# compiled dist is copied from the builder below.
+COPY --from=prod-deps --chown=api:nodejs /app/node_modules ./node_modules
+COPY --from=prod-deps --chown=api:nodejs /app/apps/api/node_modules ./apps/api/node_modules
+COPY --from=prod-deps --chown=api:nodejs /app/packages/pricing/node_modules ./packages/pricing/node_modules
+COPY --from=builder  --chown=api:nodejs /app/apps/api/dist ./apps/api/dist
+COPY --from=builder  --chown=api:nodejs /app/apps/api/prisma ./apps/api/prisma
+COPY --from=builder  --chown=api:nodejs /app/apps/api/package.json ./apps/api/
+COPY --from=builder  --chown=api:nodejs /app/packages/types/dist ./packages/types/dist
+COPY --from=builder  --chown=api:nodejs /app/packages/types/package.json ./packages/types/
+COPY --from=builder  --chown=api:nodejs /app/packages/pricing/dist ./packages/pricing/dist
+COPY --from=builder  --chown=api:nodejs /app/packages/pricing/package.json ./packages/pricing/
+# Prisma engine + generated client come from the builder's dev install
+COPY --from=builder  --chown=api:nodejs /app/node_modules/.prisma ./node_modules/.prisma
+
+USER api
+EXPOSE 3001
+
+# Compose uses this to gate `depends_on: condition: service_healthy`.
+HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=5 \
+  CMD wget --no-verbose --tries=1 --spider http://127.0.0.1:3001/health || exit 1
+
+# Node is PID 1 here; NestJS must call app.enableShutdownHooks() so SIGTERM drains cleanly.
+CMD ["node", "apps/api/dist/main.js"]

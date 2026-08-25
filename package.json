@@ -1,0 +1,21 @@
+{
+  "name": "admedia-hub",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@9.12.0",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "dev": "pnpm -r --parallel dev",
+    "build": "pnpm --filter @app/types build && pnpm --filter @app/pricing build && pnpm -r build",
+    "lint": "pnpm -r lint",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "test:int": "pnpm --filter @app/api test:int",
+    "test:cov": "pnpm -r test:cov",
+    "test:e2e": "pnpm --filter @app/web test:e2e"
+  },
+  "devDependencies": {
+    "typescript": "5.6.3",
+    "@types/node": "22.7.5"
+  }
+}
