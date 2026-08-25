@@ -10,6 +10,7 @@ import { AppConfig } from './config/app-config';
 import { corsOrigins } from './config/env';
 import { DomainExceptionFilter } from './common/domain-exception.filter';
 import { BODY_LIMIT } from './config/upload-limits';
+import { startNotificationWorker } from './worker-runtime';
 
 async function bootstrap(): Promise<void> {
   // rawBody: true retains the exact received bytes. Gateway webhook signatures
@@ -66,6 +67,28 @@ async function bootstrap(): Promise<void> {
 
   // Required for graceful SIGTERM handling — node is PID 1 in the container.
   app.enableShutdownHooks();
+
+  // Hosts whose free tier has no background-worker type can run the queue
+  // consumer inside this process. Off by default: a worker sharing the event
+  // loop with request handling is a compromise, and every deployment that can
+  // afford a second process should run `node apps/api/dist/worker.js` instead.
+  if (process.env.RUN_WORKER_IN_PROCESS === 'true') {
+    const running = await startNotificationWorker(env);
+    // Nest's own shutdown hooks close the HTTP server; this drains the queue
+    // alongside them. Awaiting inside the handler keeps the event loop alive
+    // until in-flight jobs finish, so a deploy does not drop them mid-flight
+    // (AGENTS.md §6.3).
+    const bootLogger = new Logger('Bootstrap');
+    for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+      process.once(signal, () => {
+        bootLogger.log(`${signal} received — finishing in-flight jobs before exit`);
+        void running.close().then(() => bootLogger.log('Queue drained'));
+      });
+    }
+    bootLogger.warn(
+      'Queue worker is running IN-PROCESS with the API. Acceptable on a free tier, not in production.',
+    );
+  }
 
   await app.listen(env.PORT, '0.0.0.0');
   new Logger('Bootstrap').log(`API listening on :${env.PORT} (${env.NODE_ENV})`);

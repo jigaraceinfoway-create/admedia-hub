@@ -1,0 +1,154 @@
+# Render blueprint — free-tier deployment of the AdMedia Hub Print MVP.
+#
+# SCOPE
+# A demo / review deployment. It does not meet NFR-AVAIL-01 (99.5% uptime on
+# booking and payment) and is not a production posture. Free instances sleep
+# after 15 minutes idle and take ~1 minute to wake, and the free Key Value store
+# loses everything on restart. docs/deployment/render.md lists every compromise
+# and what changes when you move off free.
+#
+# TOPOLOGY
+#   web + api        Render free web services, built from the repo Dockerfiles
+#   Redis            Render Key Value, free  (25 MB, no persistence, 1/workspace)
+#   Postgres         Neon free tier          (Render's own free Postgres is
+#                                             DELETED 30 days after creation)
+#   Object storage   Cloudflare R2 free      (10 GB, S3-compatible)
+#   Email            Resend SMTP free        (3k/month)
+#
+# MIGRATIONS
+# Render's free plan supports neither pre-deploy commands nor shell access, so
+# migrations cannot run on Render at all. They run from your machine against
+# Neon, which is internet-reachable — see docs/deployment/render.md. That keeps
+# migrations an explicit, human-triggered step rather than an app-boot race
+# (AGENTS.md §6.2), which is what we wanted anyway.
+#
+# `sync: false` means "set once in the Render dashboard, never committed".
+
+services:
+  # ─── Queue backend ────────────────────────────────────────────────────────
+  - type: keyvalue
+    name: admedia-cache
+    plan: free
+    region: singapore
+    # Only the API talks to it, and Render's free tier has no private network,
+    # so this is closed to the public internet and reached over Render's
+    # internal address by the services in this blueprint.
+    ipAllowList: []
+    # BullMQ requires noeviction: under allkeys-lru the store would silently
+    # discard job data when it fills, which for a settlement or notification
+    # queue means work that was accepted and then vanished. With noeviction a
+    # full queue fails loudly instead.
+    maxmemoryPolicy: noeviction
+
+  # ─── API ──────────────────────────────────────────────────────────────────
+  - type: web
+    name: admedia-api
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile.api
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: info
+      - key: PORT
+        value: 3001
+
+      # Neon pooled connection string, including ?sslmode=require.
+      # Use the POOLED endpoint: free instances restart often and a direct
+      # connection per instance exhausts Neon's limit faster than pgbouncer does.
+      - key: DATABASE_URL
+        sync: false
+
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: admedia-cache
+          property: connectionString
+
+      # Generated once by Render and then held. Rotating either invalidates
+      # every session and refresh token in flight.
+      - key: JWT_ACCESS_SECRET
+        generateValue: true
+      - key: JWT_REFRESH_SECRET
+        generateValue: true
+      # Without this the payment webhook refuses all traffic by design, so it
+      # is generated rather than left unset.
+      - key: PAYMENT_WEBHOOK_SECRET
+        generateValue: true
+
+      # Must be the web service's full public origin, e.g.
+      # https://admedia-web.onrender.com — no trailing slash.
+      # Not derivable: Render's fromService exposes only host/port/hostport and
+      # those are private-network values, which the free plan does not have.
+      - key: CORS_ORIGINS
+        sync: false
+
+      # No background-worker type on the free plan, so the BullMQ consumer runs
+      # inside this process. A documented compromise (see main.ts) — the worker
+      # then competes with request handling for the event loop, and a crash
+      # takes both down.
+      - key: RUN_WORKER_IN_PROCESS
+        value: 'true'
+      - key: WORKER_CONCURRENCY
+        value: '2'
+
+      # Cloudflare R2 — S3-compatible, path-style, region "auto".
+      - key: S3_ENDPOINT
+        sync: false                       # https://<account-id>.r2.cloudflarestorage.com
+      - key: S3_BUCKET
+        value: admedia-media
+      - key: S3_REGION
+        value: auto
+      - key: S3_FORCE_PATH_STYLE
+        value: 'true'
+      - key: S3_ACCESS_KEY
+        sync: false
+      - key: S3_SECRET_KEY
+        sync: false
+
+      # Resend SMTP, or any relay. Port 465 is implicit TLS, hence SMTP_SECURE.
+      - key: SMTP_HOST
+        value: smtp.resend.com
+      - key: SMTP_PORT
+        value: '465'
+      - key: SMTP_SECURE
+        value: 'true'
+      - key: SMTP_USER
+        value: resend
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: MAIL_FROM
+        sync: false                       # must be a domain verified with Resend
+
+      # 512 MB of RAM will not comfortably hold a 25 MB upload as base64 in a
+      # JSON body alongside everything else.
+      - key: MAX_UPLOAD_MB
+        value: '10'
+      - key: DEFAULT_CURRENCY
+        value: INR
+      - key: DEFAULT_TIMEZONE
+        value: Asia/Kolkata
+
+  # ─── Web ──────────────────────────────────────────────────────────────────
+  - type: web
+    name: admedia-web
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile.web
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: '3000'
+      # Server-side base URL the Next app uses to reach the API. Must be the
+      # API's full public origin, e.g. https://admedia-api.onrender.com.
+      # Underivable for the same reason CORS_ORIGINS is.
+      - key: API_INTERNAL_URL
+        sync: false

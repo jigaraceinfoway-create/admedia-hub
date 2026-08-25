@@ -1,0 +1,7 @@
+Next.js serves this directory at the site root.
+
+It is kept in git deliberately: Dockerfile.web's runner stage does
+`COPY --from=builder /app/apps/web/public ./apps/web/public`, and a COPY of a
+path that does not exist fails the build. The dev stage never runs that line,
+so an empty public/ breaks the production image only — which is the worst place
+to find out.

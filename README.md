@@ -83,6 +83,14 @@ workflow engine, not instead of it.
    treats as a defect.
 4. `make init && make fresh`, then verify against the §6.5 checklist.
 
+## Deploying
+
+`docs/deployment/render.md` walks through a free-tier deployment (Render for the
+services, Neon for Postgres, Cloudflare R2 for files, Resend for email) using the
+committed `render.yaml` blueprint. It is a demo posture, not a production one —
+the guide lists what you give up and what to buy first when that stops being
+acceptable.
+
 ## Verified
 
 All three compose configurations (base, base+override, base+prod) pass `docker compose config`
